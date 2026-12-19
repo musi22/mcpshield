@@ -13,15 +13,26 @@ class MCPShieldError(Exception):
 
 
 class MCPShieldDecision:
-    def __init__(self, action: str, allowed: bool, risk_score: int, reason: str, approval_id: Optional[str] = None):
+    def __init__(
+        self,
+        action: str,
+        allowed: bool,
+        risk_score: int,
+        reason: str,
+        approval_id: Optional[str] = None,
+        rule_id: Optional[str] = None,
+        policy_matched: Optional[str] = None,
+    ):
         self.action = action
         self.allowed = allowed
         self.risk_score = risk_score
         self.reason = reason
         self.approval_id = approval_id
+        self.rule_id = rule_id
+        self.policy_matched = policy_matched
 
     def __repr__(self):
-        return f"<MCPShieldDecision action={self.action} allowed={self.allowed} risk_score={self.risk_score}>"
+        return f"<MCPShieldDecision action={self.action} allowed={self.allowed} rule_id={self.rule_id} risk_score={self.risk_score}>"
 
 
 class MCPShield:
@@ -65,6 +76,8 @@ class MCPShield:
                 risk_score=data.get("risk_score", 0),
                 reason=data.get("reason", ""),
                 approval_id=data.get("approval_id"),
+                rule_id=data.get("rule_id"),
+                policy_matched=data.get("policy_matched"),
             )
 
     def scan(self, target: str, scan_type: str = "remote_url") -> Dict[str, Any]:

@@ -3,6 +3,9 @@ MCPShield Runtime Gateway Service
 MCP 2026-07-28 Protocol Engine, Reverse Proxy, SSRF Guard, DLP, and Policy Evaluator.
 """
 
+import os
+import re
+import json
 import time
 import uuid
 import hashlib
@@ -47,6 +50,32 @@ class GatewaySecurityException(Exception):
         self.code = code
         self.risk_score = risk_score
         self.approval_id = approval_id
+
+
+_VALID_SQL_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
+def compute_approval_binding(
+    workspace_id: str,
+    agent_id: str,
+    server_slug: str,
+    tool_name: str,
+    arguments: Dict[str, Any],
+) -> str:
+    """Compute a deterministic SHA-256 binding digest for an approval request."""
+    canonical = json.dumps(
+        {
+            "workspace_id": workspace_id,
+            "agent_id": agent_id,
+            "server_slug": server_slug,
+            "tool_name": tool_name,
+            "arguments": arguments,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class SSRFGuard:
@@ -271,9 +300,33 @@ class MCPGatewayService:
             }
 
         tool_name = params.get("name") if mcp_method == "tools/call" else None
-        arguments = params.get("arguments", {})
-        if arguments is None or not isinstance(arguments, dict):
-            arguments = {}
+        if mcp_method == "tools/call":
+            if not tool_name or not isinstance(tool_name, str):
+                return 400, {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: 'name' must be a non-empty string for tools/call."
+                    }
+                }
+            raw_arguments = params.get("arguments")
+            if raw_arguments is None:
+                arguments = {}
+            elif isinstance(raw_arguments, dict):
+                arguments = raw_arguments
+            else:
+                return 400, {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: 'arguments' must be a JSON object."
+                    }
+                }
+        else:
+            raw_arguments = params.get("arguments")
+            arguments = raw_arguments if isinstance(raw_arguments, dict) else {}
 
         # 1. Resolve Workspace
         ws_stmt = select(Workspace).where(Workspace.slug == workspace_slug)
@@ -354,7 +407,6 @@ class MCPGatewayService:
             is_authenticated = True
         else:
             # Enforce agent authentication if requested via header or env
-            import os
             enforce_agent_auth = (
                 os.environ.get("MCP_ENFORCE_AGENT_AUTH", "false").lower() == "true"
                 or headers.get("x-enforce-auth") == "true"
@@ -450,6 +502,7 @@ class MCPGatewayService:
         decision_action = PolicyAction.ALLOW
         decision_reason = "Stateless metadata discovery allowed."
         matched_policy_name = None
+        matched_rule_id = None
 
         if mcp_method == "tools/call":
             # Load active workspace policies
@@ -458,33 +511,45 @@ class MCPGatewayService:
             db_policies = pols_res.scalars().all()
 
             engine = PolicyEngine(default_mode=workspace.default_policy_mode)
+            fail_closed = (getattr(workspace, "fail_behavior", "fail_closed") or "fail_closed").lower() != "fail_open"
             policy_defs = []
+            parse_failed = False
             for p in db_policies:
                 try:
                     pdef = engine.parse_yaml_policy(p.definition_yaml)
                     pdef.id = p.id
                     policy_defs.append(pdef)
                 except Exception:
+                    if fail_closed:
+                        parse_failed = True
+                        break
                     continue
 
-            eval_ctx = PolicyEvaluationContext(
-                organization_id="",
-                workspace_id=workspace.id,
-                agent_name=agent_id,
-                agent_id=agent_id,
-                server_slug=server_slug,
-                tool_name=tool_name,
-                method=mcp_method,
-                environment="production",
-                arguments=arguments,
-                risk_score=risk_score,
-                client_ip=client_ip
-            )
+            if parse_failed:
+                decision_action = PolicyAction.DENY
+                decision_reason = "Policy evaluation failed closed due to invalid policy definition."
+                matched_policy_name = "system-fail-closed"
+                matched_rule_id = "policy-parse-error"
+            else:
+                eval_ctx = PolicyEvaluationContext(
+                    organization_id="",
+                    workspace_id=workspace.id,
+                    agent_name=agent_id,
+                    agent_id=agent_id,
+                    server_slug=server_slug,
+                    tool_name=tool_name,
+                    method=mcp_method,
+                    environment="production",
+                    arguments=arguments,
+                    risk_score=risk_score,
+                    client_ip=client_ip
+                )
 
-            decision = engine.evaluate(policy_defs, eval_ctx)
-            decision_action = decision.action
-            decision_reason = decision.reason
-            matched_policy_name = decision.matched_policy_name
+                decision = engine.evaluate(policy_defs, eval_ctx)
+                decision_action = decision.action
+                decision_reason = decision.reason
+                matched_policy_name = decision.matched_policy_name
+                matched_rule_id = decision.matched_rule_id
 
         # 7. Enforcement
         if decision_action == PolicyAction.DENY:
@@ -497,7 +562,12 @@ class MCPGatewayService:
                 action="deny",
                 reason=decision_reason,
                 risk_score=risk_score,
-                sanitized_payload={"tool": tool_name, "arguments": arguments}
+                sanitized_payload={
+                    "tool": tool_name,
+                    "arguments": arguments,
+                    "policy": matched_policy_name,
+                    "rule_id": matched_rule_id,
+                }
             )
             return 403, {
                 "jsonrpc": "2.0",
@@ -506,75 +576,172 @@ class MCPGatewayService:
                     "code": -32003,
                     "message": f"Access Denied by MCPShield: {decision_reason}",
                     "data": {
+                        "decision": "deny",
                         "risk_score": risk_score,
                         "policy": matched_policy_name,
+                        "rule_id": matched_rule_id,
                         "tool": tool_name
                     }
                 }
             }
 
         elif decision_action == PolicyAction.REQUIRE_APPROVAL:
-            # Create human approval request record
-            approval_token = f"appr_{uuid.uuid4().hex[:16]}"
-            expires_at = datetime.utcnow() + timedelta(hours=2)
+            # Check for client-supplied approval redemption (headers or params._meta)
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            supplied_approval_id = headers.get("x-mcp-approval-id") or meta.get("approval_id")
+            supplied_approval_token = headers.get("x-mcp-approval-token") or meta.get("approval_token")
 
-            appr_req = ApprovalRequest(
-                workspace_id=workspace.id,
-                token=approval_token,
-                agent_id=agent_id,
-                server_slug=server_slug,
-                tool_name=tool_name or "unknown",
-                arguments=arguments,
-                risk_score=risk_score,
-                risk_reason="\n".join(risk_reasons),
-                status="pending",
-                expires_at=expires_at
-            )
-            self.db.add(appr_req)
-            await self.db.flush()
+            if supplied_approval_id or supplied_approval_token:
+                appr_stmt = select(ApprovalRequest).where(ApprovalRequest.workspace_id == workspace.id)
+                if supplied_approval_id:
+                    appr_stmt = appr_stmt.where(ApprovalRequest.id == supplied_approval_id)
+                if supplied_approval_token:
+                    appr_stmt = appr_stmt.where(ApprovalRequest.token == supplied_approval_token)
+                appr_res = await self.db.execute(appr_stmt)
+                existing_appr = appr_res.scalars().first()
 
-            await self._record_audit_event(
-                workspace_id=workspace.id,
-                event_type="mcp.approval.requested",
-                agent_id=agent_id,
-                server_slug=server_slug,
-                tool_name=tool_name,
-                action="require_approval",
-                reason=decision_reason,
-                risk_score=risk_score,
-                sanitized_payload={"approval_token": approval_token, "arguments": arguments}
-            )
-            await self.db.commit()
+                rejection_reason = None
+                if not existing_appr:
+                    rejection_reason = "Invalid or unknown approval_id/approval_token."
+                elif datetime.utcnow() > existing_appr.expires_at:
+                    if existing_appr.status in ("pending", "approved"):
+                        existing_appr.status = "expired"
+                        await self.db.commit()
+                    rejection_reason = "Approval has expired."
+                elif existing_appr.status != "approved":
+                    rejection_reason = f"Approval is not redeemable (status: '{existing_appr.status}')."
+                else:
+                    expected_binding = compute_approval_binding(
+                        workspace_id=workspace.id,
+                        agent_id=existing_appr.agent_id,
+                        server_slug=existing_appr.server_slug,
+                        tool_name=existing_appr.tool_name,
+                        arguments=existing_appr.arguments or {},
+                    )
+                    actual_binding = compute_approval_binding(
+                        workspace_id=workspace.id,
+                        agent_id=agent_id,
+                        server_slug=server_slug,
+                        tool_name=tool_name or "",
+                        arguments=arguments,
+                    )
+                    if expected_binding != actual_binding:
+                        rejection_reason = "Approval binding mismatch: agent, server, tool, or arguments do not match approved request."
 
-            # Optional Real-Time Webhook Alert (e.g. Slack / Discord / PagerDuty)
-            slack_webhook = os.environ.get("SLACK_WEBHOOK_URL")
-            if slack_webhook:
-                try:
-                    slack_payload = {
-                        "text": f":warning: *[MCPShield]* Human Approval Required\n"
-                                f"*Workspace*: `{workspace_slug}` | *Agent*: `{agent_id}`\n"
-                                f"*Tool*: `{tool_name}` | *Risk Score*: `{risk_score}/100`\n"
-                                f"*Reason*: {decision_reason}\n"
-                                f"*Approval ID*: `{appr_req.id}`"
+                if rejection_reason:
+                    await self._record_audit_event(
+                        workspace_id=workspace.id,
+                        event_type="mcp.approval.rejected_redemption",
+                        agent_id=agent_id,
+                        server_slug=server_slug,
+                        tool_name=tool_name,
+                        action="deny",
+                        reason=rejection_reason,
+                        risk_score=max(risk_score, 85),
+                        sanitized_payload={
+                            "approval_id": supplied_approval_id,
+                            "rule_id": matched_rule_id,
+                            "tool": tool_name,
+                        }
+                    )
+                    return 403, {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32003,
+                            "message": f"Approval Redemption Denied by MCPShield: {rejection_reason}",
+                            "data": {
+                                "decision": "deny",
+                                "approval_id": supplied_approval_id,
+                                "policy": matched_policy_name,
+                                "rule_id": matched_rule_id,
+                                "tool": tool_name,
+                            }
+                        }
                     }
-                    async with httpx.AsyncClient(timeout=3.0) as webhook_client:
-                        await webhook_client.post(slack_webhook, json=slack_payload)
-                except Exception:
-                    pass
 
-            return 202, {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "status": "APPROVAL_REQUIRED",
-                    "approval_id": appr_req.id,
-                    "approval_token": approval_token,
-                    "message": f"Tool call paused: {decision_reason}",
-                    "risk_score": risk_score,
-                    "reasons": risk_reasons,
-                    "dashboard_review_url": f"http://localhost:3000/approvals?id={appr_req.id}"
+                # Valid single-use redemption: consume approval and proceed to execution
+                existing_appr.status = "executed"
+                await self.db.commit()
+            else:
+                # Create human approval request record
+                approval_token = f"appr_{uuid.uuid4().hex[:16]}"
+                expires_at = datetime.utcnow() + timedelta(hours=2)
+                binding_hash = compute_approval_binding(
+                    workspace_id=workspace.id,
+                    agent_id=agent_id,
+                    server_slug=server_slug,
+                    tool_name=tool_name or "unknown",
+                    arguments=arguments,
+                )
+
+                appr_req = ApprovalRequest(
+                    workspace_id=workspace.id,
+                    token=approval_token,
+                    agent_id=agent_id,
+                    server_slug=server_slug,
+                    tool_name=tool_name or "unknown",
+                    arguments=arguments,
+                    risk_score=risk_score,
+                    risk_reason="\n".join(risk_reasons),
+                    status="pending",
+                    expires_at=expires_at
+                )
+                self.db.add(appr_req)
+                await self.db.flush()
+
+                await self._record_audit_event(
+                    workspace_id=workspace.id,
+                    event_type="mcp.approval.requested",
+                    agent_id=agent_id,
+                    server_slug=server_slug,
+                    tool_name=tool_name,
+                    action="require_approval",
+                    reason=decision_reason,
+                    risk_score=risk_score,
+                    sanitized_payload={
+                        "approval_id": appr_req.id,
+                        "approval_token": approval_token,
+                        "rule_id": matched_rule_id,
+                        "binding_hash": binding_hash,
+                        "arguments": arguments,
+                    }
+                )
+                await self.db.commit()
+
+                # Optional Real-Time Webhook Alert (e.g. Slack / Discord / PagerDuty)
+                slack_webhook = os.environ.get("SLACK_WEBHOOK_URL")
+                if slack_webhook:
+                    try:
+                        slack_payload = {
+                            "text": f":warning: *[MCPShield]* Human Approval Required\n"
+                                    f"*Workspace*: `{workspace_slug}` | *Agent*: `{agent_id}`\n"
+                                    f"*Tool*: `{tool_name}` | *Risk Score*: `{risk_score}/100`\n"
+                                    f"*Reason*: {decision_reason}\n"
+                                    f"*Approval ID*: `{appr_req.id}`"
+                        }
+                        async with httpx.AsyncClient(timeout=3.0) as webhook_client:
+                            await webhook_client.post(slack_webhook, json=slack_payload)
+                    except Exception:
+                        pass
+
+                return 202, {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "status": "APPROVAL_REQUIRED",
+                        "decision": "require_approval",
+                        "approval_id": appr_req.id,
+                        "approval_token": approval_token,
+                        "policy": matched_policy_name,
+                        "rule_id": matched_rule_id,
+                        "binding_hash": binding_hash,
+                        "message": f"Tool call paused: {decision_reason}",
+                        "risk_score": risk_score,
+                        "reasons": risk_reasons,
+                        "dashboard_review_url": f"http://localhost:3000/approvals?id={appr_req.id}"
+                    }
                 }
-            }
 
         # 8. Proxy to Target MCP Server or Execute Native Cloud Connector
         try:
@@ -640,10 +807,19 @@ class MCPGatewayService:
                         }
                     }
                 elif tool_name == "database.query_table":
-                    tbl_name = arguments.get("table_name", "agents")
-                    limit_n = min(int(arguments.get("limit", 10)), 50)
-                    # Safe parameterized query on verified table
-                    q_res = await self.db.execute(text(f"SELECT * FROM {tbl_name} LIMIT :lim"), {"lim": limit_n})
+                    tbl_name = str(arguments.get("table_name", "agents"))
+                    if not _VALID_SQL_IDENTIFIER.match(tbl_name):
+                        return 400, {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32602,
+                                "message": f"Invalid table_name '{tbl_name}': must be a valid SQL identifier."
+                            }
+                        }
+                    limit_n = max(1, min(int(arguments.get("limit", 10)), 50))
+                    # Safe quoted identifier with parameterized limit
+                    q_res = await self.db.execute(text(f'SELECT * FROM "{tbl_name}" LIMIT :lim'), {"lim": limit_n})
                     cols = list(q_res.keys())
                     rows = [dict(zip(cols, [str(val) for val in r])) for r in q_res.fetchall()]
                     target_data = {
@@ -661,7 +837,24 @@ class MCPGatewayService:
                         }
                     }
                 elif tool_name == "database.execute_sql":
-                    raw_sql = arguments.get("query", "SELECT version();")
+                    raw_sql = str(arguments.get("query", "")).strip()
+                    allow_raw_sql = os.environ.get("MCPSHIELD_ALLOW_RAW_SQL", "false").lower() == "true"
+                    if not raw_sql:
+                        return 400, {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32602, "message": "Invalid params: 'query' must be a non-empty SQL string."}
+                        }
+                    if not allow_raw_sql:
+                        return 403, {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32003,
+                                "message": "Access Denied by MCPShield: Raw SQL execution is disabled unless MCPSHIELD_ALLOW_RAW_SQL=true.",
+                                "data": {"decision": "deny", "rule_id": "builtin-raw-sql-disabled", "tool": tool_name}
+                            }
+                        }
                     exec_res = await self.db.execute(text(raw_sql))
                     await self.db.commit()
                     row_cnt = exec_res.rowcount if hasattr(exec_res, "rowcount") and exec_res.rowcount >= 0 else 1

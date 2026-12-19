@@ -97,6 +97,7 @@ ${colors.bold}COMMANDS:${colors.reset}
   policies push <file>      Deploy or update a policy on MCPShield
   gateway status            Check the status of the runtime MCP gateway
   audit tail                Stream or view recent immutable audit events
+  mcp                       Start the MCPShield stdio MCP server (JSON-RPC 2.0 over stdio)
   login                     Authenticate CLI with MCPShield API
 `);
     return;
@@ -337,6 +338,12 @@ ${colors.bold}COMMANDS:${colors.reset}
           console.log('');
         }
         break;
+      }
+
+      case 'mcp': {
+        const { startStdioServer } = require('./mcpshield-mcp');
+        startStdioServer();
+        return;
       }
 
       case 'login': {

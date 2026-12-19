@@ -109,11 +109,16 @@ class PolicyEngine:
 
     def parse_yaml_policy(self, yaml_str: str) -> PolicyDefinition:
         data = yaml.safe_load(yaml_str)
+        if not isinstance(data, dict):
+            raise ValueError("Policy YAML must decode to a mapping object.")
         return self._normalize_policy(data)
 
     def _normalize_policy(self, data: Dict[str, Any]) -> PolicyDefinition:
+        policy_name = data.get("name", "unnamed-policy")
         rules = []
-        for raw_rule in data.get("rules", []):
+        for idx, raw_rule in enumerate(data.get("rules", []), start=1):
+            if not isinstance(raw_rule, dict):
+                raise ValueError(f"Policy '{policy_name}' rule #{idx} must be a mapping object.")
             conditions = []
             # Check explicit conditions list
             for raw_cond in raw_rule.get("conditions", []):
@@ -139,8 +144,9 @@ class PolicyEngine:
                     if cond:
                         conditions.append(cond)
 
+            rule_id = raw_rule.get("id") or f"{policy_name}:rule-{idx}"
             rule = PolicyRule(
-                id=raw_rule.get("id"),
+                id=rule_id,
                 description=raw_rule.get("description"),
                 when=when if isinstance(when, dict) else {},
                 conditions=conditions,
@@ -154,7 +160,7 @@ class PolicyEngine:
 
         return PolicyDefinition(
             id=data.get("id"),
-            name=data.get("name", "unnamed-policy"),
+            name=policy_name,
             description=data.get("description", ""),
             enabled=data.get("enabled", True),
             subject=subject,
@@ -172,8 +178,12 @@ class PolicyEngine:
             "_eq": ComparisonOperator.EQ,
             "_neq": ComparisonOperator.NEQ,
             "_contains": ComparisonOperator.CONTAINS,
+            "_not_contains": ComparisonOperator.NOT_CONTAINS,
             "_regex": ComparisonOperator.MATCHES_REGEX,
             "_in": ComparisonOperator.IN,
+            "_not_in": ComparisonOperator.NOT_IN,
+            "_starts_with": ComparisonOperator.STARTS_WITH,
+            "_ends_with": ComparisonOperator.ENDS_WITH,
         }
         for suffix, op in op_map.items():
             if key.endswith(suffix):
@@ -223,6 +233,10 @@ class PolicyEngine:
                 return val not in cond.value if isinstance(cond.value, list) else True
             elif cond.operator == ComparisonOperator.MATCHES_REGEX:
                 return bool(re.search(str(cond.value), str(val), re.IGNORECASE))
+            elif cond.operator == ComparisonOperator.STARTS_WITH:
+                return str(val).lower().startswith(str(cond.value).lower())
+            elif cond.operator == ComparisonOperator.ENDS_WITH:
+                return str(val).lower().endswith(str(cond.value).lower())
         except (ValueError, TypeError):
             return False
 
@@ -284,6 +298,7 @@ class PolicyEngine:
             # Fallback to default
             return PolicyDecision(
                 action=self.default_mode,
+                matched_rule_id=f"default-{self.default_mode.value}",
                 reason=f"No matching policy rule found. Applying workspace default '{self.default_mode.value}'.",
                 risk_score=context.risk_score,
             )

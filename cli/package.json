@@ -1,9 +1,10 @@
 {
   "name": "@rashmi2206/mcpshield",
-  "version": "1.0.3",
-  "description": "CLI for MCPShield: Security gateway, policy engine, scanner, and observability platform for MCP infrastructure.",
+  "version": "1.1.0",
+  "description": "CLI and stdio MCP server for MCPShield: Security gateway, policy engine, scanner, and observability platform for MCP infrastructure.",
   "bin": {
-    "mcpshield": "bin/mcpshield.js"
+    "mcpshield": "bin/mcpshield.js",
+    "mcpshield-mcp": "bin/mcpshield-mcp.js"
   },
   "files": [
     "bin",

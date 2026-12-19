@@ -22,6 +22,8 @@ export interface DecisionResult {
   allowed: boolean;
   risk_score: number;
   reason: string;
+  rule_id?: string;
+  policy_matched?: string;
   approval_id?: string;
 }
 
@@ -63,6 +65,8 @@ export class MCPShield {
       allowed: data.action === 'allow',
       risk_score: data.risk_score || 0,
       reason: data.reason || '',
+      rule_id: data.rule_id,
+      policy_matched: data.policy_matched,
       approval_id: data.approval_id,
     };
   }

@@ -49,8 +49,9 @@ from apps.api.models import (
     Notification,
     LeadModel
 )
-from apps.api.gateway_service import MCPGatewayService, RuntimeRiskEngine, SSRFGuard
+from apps.api.gateway_service import MCPGatewayService, RuntimeRiskEngine, SSRFGuard, compute_approval_binding
 from packages.scanner_rules import MCPScanner, FindingSeverity
+from packages.scanner_rules.dlp import DLPInspector, DLPAction
 from packages.policy_engine import PolicyEngine, PolicyEvaluationContext, PolicyAction
 
 JWT_SECRET = os.environ.get("JWT_SECRET", "mcpshield-enterprise-super-secret-key-2026")
@@ -429,31 +430,86 @@ async def sdk_authorize_check(
     policies = pols_res.scalars().all()
 
     engine = PolicyEngine(default_mode=ws.default_policy_mode if ws else "deny")
+    fail_closed = (getattr(ws, "fail_behavior", "fail_closed") if ws else "fail_closed") != "fail_open"
     pdefs = []
+    parse_failed = False
     for p in policies:
         try:
-            pdefs.append(engine.parse_yaml_policy(p.definition_yaml))
+            pdef = engine.parse_yaml_policy(p.definition_yaml)
+            pdef.id = p.id
+            pdefs.append(pdef)
         except Exception:
+            if fail_closed:
+                parse_failed = True
+                break
             continue
+
+    if parse_failed:
+        return {
+            "action": PolicyAction.DENY.value,
+            "decision": PolicyAction.DENY.value,
+            "allowed": False,
+            "risk_score": risk_score,
+            "reasons": reasons,
+            "reason": "Policy evaluation failed closed due to invalid policy definition.",
+            "policy_matched": "system-fail-closed",
+            "rule_id": "policy-parse-error",
+            "approval_id": None,
+        }
 
     ctx = PolicyEvaluationContext(
         organization_id="",
         workspace_id=ws.id if ws else "",
         agent_name=payload.agent,
+        agent_id=payload.agent,
         server_slug=payload.server,
         tool_name=payload.tool,
+        environment=payload.environment,
         arguments=payload.arguments,
         risk_score=risk_score
     )
 
     decision = engine.evaluate(pdefs, ctx)
+    approval_id = None
+    approval_token = None
+    binding_hash = None
+    if decision.action == PolicyAction.REQUIRE_APPROVAL and ws is not None:
+        approval_token = f"appr_{uuid.uuid4().hex[:16]}"
+        binding_hash = compute_approval_binding(
+            workspace_id=ws.id,
+            agent_id=payload.agent,
+            server_slug=payload.server,
+            tool_name=payload.tool,
+            arguments=payload.arguments,
+        )
+        appr_req = ApprovalRequest(
+            workspace_id=ws.id,
+            token=approval_token,
+            agent_id=payload.agent,
+            server_slug=payload.server,
+            tool_name=payload.tool,
+            arguments=payload.arguments,
+            risk_score=risk_score,
+            risk_reason="\n".join(reasons),
+            status="pending",
+            expires_at=datetime.utcnow() + timedelta(hours=2),
+        )
+        db.add(appr_req)
+        await db.commit()
+        approval_id = appr_req.id
+
     return {
         "action": decision.action.value,
+        "decision": decision.action.value,
         "allowed": decision.action == PolicyAction.ALLOW,
         "risk_score": risk_score,
         "reasons": reasons,
         "reason": decision.reason,
-        "policy_matched": decision.matched_policy_name
+        "policy_matched": decision.matched_policy_name,
+        "rule_id": decision.matched_rule_id,
+        "approval_id": approval_id,
+        "approval_token": approval_token,
+        "binding_hash": binding_hash,
     }
 
 
@@ -1097,10 +1153,15 @@ async def delete_policy(policy_id: str, current_user: User = Depends(get_current
 class ApprovalDecisionPayload(BaseModel):
     decision: str  # "approve" or "reject"
     comment: str = ""
+    execute_immediately: bool = True
 
 
 @app.get("/api/v1/approvals")
-async def list_approvals(status_filter: Optional[str] = None, db: AsyncSession = Depends(get_db)):
+async def list_approvals(
+    status_filter: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
     stmt = select(ApprovalRequest).order_by(ApprovalRequest.created_at.desc())
     if status_filter:
         stmt = stmt.where(ApprovalRequest.status == status_filter)
@@ -1155,9 +1216,16 @@ async def submit_approval_decision(
     )
     db.add(decision_rec)
 
-    # If approved, immediately execute against the target MCP server!
+    # If approved and immediate execution requested, execute with DLP & SSRF enforcement
     execution_result = None
-    if payload.decision == "approve":
+    if payload.decision == "approve" and payload.execute_immediately:
+        dlp = DLPInspector()
+        in_dlp = dlp.inspect_and_sanitize(appr.arguments or {}, enforce_action=DLPAction.BLOCK)
+        if not in_dlp.passed:
+            appr.status = "rejected"
+            await db.commit()
+            raise HTTPException(status_code=403, detail=f"Approval replay blocked by input DLP: {in_dlp.violation_reason}")
+
         srv_res = await db.execute(
             select(MCPServer).where(
                 MCPServer.workspace_id == appr.workspace_id,
@@ -1179,7 +1247,11 @@ async def submit_approval_decision(
                     },
                     headers={"Content-Type": "application/json", "MCP-Protocol-Version": "2026-07-28"}
                 )
-                execution_result = exec_resp.json()
+                raw_result = exec_resp.json()
+                out_dlp = dlp.inspect_and_sanitize(raw_result, enforce_action=DLPAction.REDACT)
+                if not out_dlp.passed or out_dlp.action == DLPAction.BLOCK:
+                    raise HTTPException(status_code=502, detail="Approval replay blocked by response DLP.")
+                execution_result = out_dlp.sanitized_data if out_dlp.sanitized_data is not None else raw_result
                 decision_rec.executed_result = execution_result
                 appr.status = "executed"
 
